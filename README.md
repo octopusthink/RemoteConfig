@@ -189,6 +189,11 @@ If you only need to know whether remote values are in effect, use
 `hasRemoteValues`. It's `false` until a remote fetch has succeeded for this
 build of the app, and SwiftUI views that read it update when it changes.
 
+`hasEverFetchedRemoteValues` is `true` once any remote fetch has succeeded on
+the device, and stays `true` even after a new build discards cached overrides.
+It's stored in the configured `UserDefaults`, so it resets only if that's wiped
+(eg. the app is reinstalled).
+
 ## Configuration reference
 
 | Property | Default | Description |

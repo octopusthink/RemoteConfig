@@ -69,6 +69,15 @@ public final class RemoteConfig {
     /// ``lastRefreshed``.
     public var hasRemoteValues: Bool { lastRefreshed != nil }
 
+    /// Whether valid remote values have *ever* been fetched on this device.
+    ///
+    /// Unlike ``hasRemoteValues``, this stays `true` forever after the first
+    /// successful fetch — including after cached overrides are discarded
+    /// because a newer build shipped. It's persisted in
+    /// ``RemoteConfiguration/userDefaults``, so it only resets if that storage
+    /// is wiped (eg. the app is deleted and reinstalled).
+    public private(set) var hasEverFetchedRemoteValues = false
+
     /// The active configuration. Replaced by ``configure(_:)``.
     public private(set) var configuration = RemoteConfiguration()
 
@@ -114,6 +123,7 @@ public final class RemoteConfig {
         configValues = [:]
         lastRefreshed = nil
 
+        loadHasEverFetchedRemoteValues()
         loadDefaults()
         loadCachedConfig()
 
@@ -157,6 +167,23 @@ public final class RemoteConfig {
     private var cachedDataKey: String { "\(configuration.storageKeyPrefix).cachedData" }
     private var lastUpdatedKey: String { "\(configuration.storageKeyPrefix).lastUpdated" }
     private var buildNumberKey: String { "\(configuration.storageKeyPrefix).buildNumber" }
+    private var hasEverFetchedKey: String { "\(configuration.storageKeyPrefix).hasEverFetched" }
+
+    /// Loads the persisted ``hasEverFetchedRemoteValues`` flag. Must run before
+    /// ``loadCachedConfig()`` can discard the last-fetch timestamp.
+    private func loadHasEverFetchedRemoteValues() {
+        let userDefaults = configuration.userDefaults
+
+        // Versions before this flag existed only recorded a timestamp on each
+        // successful fetch, so treat one as proof of an earlier fetch.
+        if !userDefaults.bool(forKey: hasEverFetchedKey),
+            userDefaults.double(forKey: lastUpdatedKey) > 0
+        {
+            userDefaults.set(true, forKey: hasEverFetchedKey)
+        }
+
+        hasEverFetchedRemoteValues = userDefaults.bool(forKey: hasEverFetchedKey)
+    }
 
     /// Serializes the current values and saves them as the cached overrides.
     private func saveCachedConfig() {
@@ -269,6 +296,9 @@ public final class RemoteConfig {
             let now = Date()
             configuration.userDefaults.set(now.timeIntervalSince1970, forKey: lastUpdatedKey)
             lastRefreshed = now
+
+            configuration.userDefaults.set(true, forKey: hasEverFetchedKey)
+            hasEverFetchedRemoteValues = true
         } catch {
             RemoteConfigLog.error(
                 "Error fetching remote config from \(url.absoluteString): \(error.localizedDescription)"

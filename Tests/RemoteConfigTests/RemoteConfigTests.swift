@@ -597,6 +597,132 @@ import Testing
         #expect(config.hasRemoteValues == true)
     }
 
+    // MARK: Has ever fetched remote values
+
+    @Test func hasEverFetchedIsFalseWithOnlyLocalDefaults() {
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.everFetched.local"
+        )
+
+        #expect(config.hasEverFetchedRemoteValues == false)
+    }
+
+    @Test func hasEverFetchedIsFalseAfterOnlyFailedFetches() async throws {
+        let remoteURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-config-\(UUID().uuidString).json")
+        try Data("not json".utf8).write(to: remoteURL)
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.everFetched.invalid",
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates(forceUpdate: true)
+
+        #expect(config.hasEverFetchedRemoteValues == false)
+    }
+
+    @Test func hasEverFetchedPersistsAfterNewerBuildDiscardsCache() async throws {
+        let suite = "test.everFetched.build"
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: suite,
+            remoteURL: remoteURL,
+            buildNumberProvider: { 10 }
+        )
+        #expect(config.hasEverFetchedRemoteValues == false)
+
+        await config.fetchRemoteUpdates()
+        #expect(config.hasEverFetchedRemoteValues == true)
+
+        // A newer build discards the cache: no current remote values, but the
+        // device has still fetched them before.
+        let userDefaults = UserDefaults(suiteName: suite)!
+        let relaunched = RemoteConfig()
+        relaunched.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: { 20 }
+            )
+        )
+        #expect(userDefaults.data(forKey: "test.cachedData") == nil)
+        #expect(relaunched.hasRemoteValues == false)
+        #expect(relaunched.hasEverFetchedRemoteValues == true)
+    }
+
+    @Test func hasEverFetchedStaysTrueAfterFailedFetch() async throws {
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.everFetched.failAfterSuccess",
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates()
+
+        try Data("not json".utf8).write(to: remoteURL)
+        await config.fetchRemoteUpdates(forceUpdate: true)
+
+        #expect(config.hasEverFetchedRemoteValues == true)
+    }
+
+    @Test func hasEverFetchedIsInferredFromEarlierVersionsTimestamp() {
+        let suite = "test.everFetched.migration"
+        let userDefaults = UserDefaults(suiteName: suite)!
+        userDefaults.removePersistentDomain(forName: suite)
+
+        // State left by 1.0.0/1.1.0: a fetch timestamp, but no flag yet.
+        userDefaults.set(json(["featureFlagEnabled": false]), forKey: "test.cachedData")
+        userDefaults.set(Date().timeIntervalSince1970, forKey: "test.lastUpdated")
+        userDefaults.set(10, forKey: "test.buildNumber")
+
+        // Even when the newer build discards that cache on this same launch.
+        let config = RemoteConfig()
+        config.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: { 20 }
+            )
+        )
+
+        #expect(config.hasRemoteValues == false)
+        #expect(config.hasEverFetchedRemoteValues == true)
+        #expect(userDefaults.bool(forKey: "test.hasEverFetched") == true)
+    }
+
+    @Test func hasEverFetchedTriggersObservation() async throws {
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.everFetched.observation",
+            remoteURL: remoteURL
+        )
+
+        let changed = ChangeFlag()
+        withObservationTracking {
+            _ = config.hasEverFetchedRemoteValues
+        } onChange: {
+            changed.fired = true
+        }
+
+        await config.fetchRemoteUpdates()
+        #expect(changed.fired)
+    }
+
     // MARK: Periodic updates
 
     @Test func startingPeriodicUpdatesAgainReplacesTheExistingLoop() throws {
