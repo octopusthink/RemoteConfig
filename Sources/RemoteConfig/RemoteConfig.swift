@@ -51,6 +51,24 @@ public final class RemoteConfig {
         }
     }
 
+    /// When the values in ``configValues`` were last refreshed from
+    /// ``RemoteConfiguration/remoteURL``.
+    ///
+    /// This is the time of the last successful remote fetch, whether it
+    /// happened in this session or was restored along with cached overrides
+    /// from a previous launch. It is `nil` when no successful fetch has
+    /// happened yet and the values come only from local defaults (including
+    /// when cached overrides were discarded because a newer build shipped).
+    public private(set) var lastRefreshed: Date?
+
+    /// Whether valid remote values have been fetched for this build of the app.
+    ///
+    /// `false` while only local defaults are in effect (``lastRefreshed`` is
+    /// `nil`), `true` once a remote fetch has succeeded — in this session or a
+    /// previous launch of the same build. Observable, since it derives from
+    /// ``lastRefreshed``.
+    public var hasRemoteValues: Bool { lastRefreshed != nil }
+
     /// The active configuration. Replaced by ``configure(_:)``.
     public private(set) var configuration = RemoteConfiguration()
 
@@ -94,6 +112,7 @@ public final class RemoteConfig {
 
         self.configuration = configuration
         configValues = [:]
+        lastRefreshed = nil
 
         loadDefaults()
         loadCachedConfig()
@@ -151,8 +170,12 @@ public final class RemoteConfig {
     }
 
     /// Discards cached overrides, reverting to bundled defaults on next load.
+    ///
+    /// Also clears the last-fetch timestamp, so the next fetch isn't throttled
+    /// and remote overrides are re-applied as soon as possible.
     private func resetCachedConfig() {
         configuration.userDefaults.removeObject(forKey: cachedDataKey)
+        configuration.userDefaults.removeObject(forKey: lastUpdatedKey)
     }
 
     /// Merges cached overrides on top of the bundled defaults, after applying
@@ -172,6 +195,11 @@ public final class RemoteConfig {
         guard let data = configuration.userDefaults.data(forKey: cachedDataKey) else { return }
         if let json = parse(data) {
             configValues.merge(json) { _, new in new }
+
+            let timestamp = configuration.userDefaults.double(forKey: lastUpdatedKey)
+            if timestamp > 0 {
+                lastRefreshed = Date(timeIntervalSince1970: timestamp)
+            }
         }
     }
 
@@ -237,7 +265,10 @@ public final class RemoteConfig {
             guard let json = parse(data) else { return }
             configValues.merge(json) { _, new in new }
             saveCachedConfig()
-            configuration.userDefaults.set(Date().timeIntervalSince1970, forKey: lastUpdatedKey)
+
+            let now = Date()
+            configuration.userDefaults.set(now.timeIntervalSince1970, forKey: lastUpdatedKey)
+            lastRefreshed = now
         } catch {
             RemoteConfigLog.error(
                 "Error fetching remote config from \(url.absoluteString): \(error.localizedDescription)"

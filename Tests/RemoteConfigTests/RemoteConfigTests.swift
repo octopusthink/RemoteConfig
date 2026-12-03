@@ -175,6 +175,39 @@ import Testing
         #expect(userDefaults.integer(forKey: "test.buildNumber") == 20)
     }
 
+    @Test func newerBuildNumberFetchesWithoutWaitingForThrottle() async throws {
+        let suite = "test.buildFetch"
+        let userDefaults = UserDefaults(suiteName: suite)!
+        userDefaults.removePersistentDomain(forName: suite)
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        // A recent fetch under an older build would normally throttle fetches.
+        userDefaults.set(json(["featureFlagEnabled": false]), forKey: "test.cachedData")
+        userDefaults.set(Date().timeIntervalSince1970, forKey: "test.lastUpdated")
+        userDefaults.set(10, forKey: "test.buildNumber")
+
+        let config = RemoteConfig()
+        config.apply(
+            RemoteConfiguration(
+                remoteURL: remoteURL,
+                defaults: .data(json(["featureFlagEnabled": true])),
+                minimumFetchInterval: 3600,
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: { 20 }
+            )
+        )
+        #expect(config.bool("featureFlagEnabled") == true)
+        #expect(userDefaults.object(forKey: "test.lastUpdated") == nil)
+
+        // The new build's first (unforced) fetch is not throttled.
+        await config.fetchRemoteUpdates()
+        #expect(config.bool("featureFlagEnabled") == false)
+        #expect(config.lastRefreshed != nil)
+    }
+
     @Test func decodeStructuredValue() {
         struct Endpoints: Codable, Equatable {
             let api: String
@@ -300,6 +333,268 @@ import Testing
 
         #expect(config.bool("featureFlagEnabled") == true)
         #expect(UserDefaults(suiteName: suite)!.double(forKey: "test.lastUpdated") == 0)
+    }
+
+    // MARK: Last refreshed
+
+    @Test func lastRefreshedIsNilWithOnlyLocalDefaults() {
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.lastRefreshed.local"
+        )
+
+        #expect(config.lastRefreshed == nil)
+    }
+
+    @Test func lastRefreshedIsSetAfterSuccessfulFetchAndRestoredOnRelaunch() async throws {
+        let suite = "test.lastRefreshed.fetch"
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: suite,
+            remoteURL: remoteURL
+        )
+        #expect(config.lastRefreshed == nil)
+
+        let before = Date()
+        await config.fetchRemoteUpdates()
+        let refreshed = try #require(config.lastRefreshed)
+        #expect(refreshed >= before.addingTimeInterval(-1))
+        #expect(refreshed <= Date())
+
+        // A relaunch restores the timestamp alongside the cached overrides.
+        let relaunched = RemoteConfig()
+        relaunched.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: UserDefaults(suiteName: suite)!,
+                storageKeyPrefix: "test",
+                buildNumberProvider: nil
+            )
+        )
+        let restored = try #require(relaunched.lastRefreshed)
+        #expect(abs(restored.timeIntervalSince(refreshed)) < 0.001)
+    }
+
+    @Test func lastRefreshedStaysNilAfterFailedFetch() async throws {
+        let remoteURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-config-\(UUID().uuidString).json")
+        try Data("not json".utf8).write(to: remoteURL)
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.lastRefreshed.invalid",
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates(forceUpdate: true)
+
+        #expect(config.lastRefreshed == nil)
+    }
+
+    @Test func failedFetchesKeepPreviousLastRefreshed() async throws {
+        let suite = "test.lastRefreshed.failAfterSuccess"
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: suite,
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates()
+        let refreshed = try #require(config.lastRefreshed)
+
+        // Invalid JSON: the previous refresh time and values are kept.
+        try Data("not json".utf8).write(to: remoteURL)
+        await config.fetchRemoteUpdates(forceUpdate: true)
+        #expect(config.lastRefreshed == refreshed)
+        #expect(config.bool("featureFlagEnabled") == false)
+
+        // Request error (missing file): likewise unchanged.
+        try FileManager.default.removeItem(at: remoteURL)
+        await config.fetchRemoteUpdates(forceUpdate: true)
+        #expect(config.lastRefreshed == refreshed)
+        #expect(config.bool("featureFlagEnabled") == false)
+    }
+
+    @Test func failedFetchAfterRelaunchKeepsRestoredLastRefreshed() async throws {
+        let suite = "test.lastRefreshed.failAfterRelaunch"
+        let userDefaults = UserDefaults(suiteName: suite)!
+        userDefaults.removePersistentDomain(forName: suite)
+
+        // A previous launch fetched successfully an hour ago.
+        let previous = Date().addingTimeInterval(-3600)
+        userDefaults.set(json(["featureFlagEnabled": false]), forKey: "test.cachedData")
+        userDefaults.set(previous.timeIntervalSince1970, forKey: "test.lastUpdated")
+
+        let remoteURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-config-\(UUID().uuidString).json")
+        try Data("not json".utf8).write(to: remoteURL)
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = RemoteConfig()
+        config.apply(
+            RemoteConfiguration(
+                remoteURL: remoteURL,
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: nil
+            )
+        )
+        let restored = try #require(config.lastRefreshed)
+        #expect(abs(restored.timeIntervalSince(previous)) < 0.001)
+
+        await config.fetchRemoteUpdates(forceUpdate: true)
+        #expect(config.lastRefreshed == restored)
+        #expect(config.bool("featureFlagEnabled") == false)
+    }
+
+    @Test func lastRefreshedIsNilWhenNewerBuildDiscardsCache() {
+        let suite = "test.lastRefreshed.build"
+        let userDefaults = UserDefaults(suiteName: suite)!
+        userDefaults.removePersistentDomain(forName: suite)
+
+        userDefaults.set(json(["featureFlagEnabled": false]), forKey: "test.cachedData")
+        userDefaults.set(Date().timeIntervalSince1970, forKey: "test.lastUpdated")
+        userDefaults.set(10, forKey: "test.buildNumber")
+
+        let config = RemoteConfig()
+        config.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: { 20 }
+            )
+        )
+
+        // Only bundled defaults are in effect, so nothing has been refreshed.
+        #expect(config.lastRefreshed == nil)
+    }
+
+    // MARK: Has remote values
+
+    @Test func hasRemoteValuesIsFalseWithOnlyLocalDefaults() {
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.hasRemote.local"
+        )
+
+        #expect(config.hasRemoteValues == false)
+    }
+
+    @Test func hasRemoteValuesIsTrueAfterSuccessfulFetchAndRelaunch() async throws {
+        let suite = "test.hasRemote.fetch"
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: suite,
+            remoteURL: remoteURL
+        )
+        #expect(config.hasRemoteValues == false)
+
+        await config.fetchRemoteUpdates()
+        #expect(config.hasRemoteValues == true)
+
+        // Still true after a relaunch restores the cached overrides.
+        let relaunched = RemoteConfig()
+        relaunched.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: UserDefaults(suiteName: suite)!,
+                storageKeyPrefix: "test",
+                buildNumberProvider: nil
+            )
+        )
+        #expect(relaunched.hasRemoteValues == true)
+    }
+
+    @Test func hasRemoteValuesIsFalseAfterOnlyFailedFetches() async throws {
+        let remoteURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-config-\(UUID().uuidString).json")
+        try Data("not json".utf8).write(to: remoteURL)
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.hasRemote.invalid",
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates(forceUpdate: true)
+
+        #expect(config.hasRemoteValues == false)
+    }
+
+    @Test func hasRemoteValuesStaysTrueAfterFailedFetch() async throws {
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.hasRemote.failAfterSuccess",
+            remoteURL: remoteURL
+        )
+        await config.fetchRemoteUpdates()
+        #expect(config.hasRemoteValues == true)
+
+        try Data("not json".utf8).write(to: remoteURL)
+        await config.fetchRemoteUpdates(forceUpdate: true)
+        #expect(config.hasRemoteValues == true)
+    }
+
+    @Test func hasRemoteValuesIsFalseWhenNewerBuildDiscardsCache() {
+        let suite = "test.hasRemote.build"
+        let userDefaults = UserDefaults(suiteName: suite)!
+        userDefaults.removePersistentDomain(forName: suite)
+
+        userDefaults.set(json(["featureFlagEnabled": false]), forKey: "test.cachedData")
+        userDefaults.set(Date().timeIntervalSince1970, forKey: "test.lastUpdated")
+        userDefaults.set(10, forKey: "test.buildNumber")
+
+        let config = RemoteConfig()
+        config.apply(
+            RemoteConfiguration(
+                defaults: .data(json(["featureFlagEnabled": true])),
+                automaticallyStartUpdates: false,
+                userDefaults: userDefaults,
+                storageKeyPrefix: "test",
+                buildNumberProvider: { 20 }
+            )
+        )
+
+        #expect(config.hasRemoteValues == false)
+    }
+
+    @Test func hasRemoteValuesTriggersObservation() async throws {
+        let remoteURL = try remoteFile(["featureFlagEnabled": false])
+        defer { try? FileManager.default.removeItem(at: remoteURL) }
+
+        let config = makeConfig(
+            defaults: .data(json(["featureFlagEnabled": true])),
+            suite: "test.hasRemote.observation",
+            remoteURL: remoteURL
+        )
+
+        let changed = ChangeFlag()
+        withObservationTracking {
+            _ = config.hasRemoteValues
+        } onChange: {
+            changed.fired = true
+        }
+
+        await config.fetchRemoteUpdates()
+        #expect(changed.fired)
+        #expect(config.hasRemoteValues == true)
     }
 
     // MARK: Periodic updates

@@ -83,7 +83,9 @@ public struct RemoteConfiguration: @unchecked Sendable {
     ///
     /// When provided and the returned build number is greater than the one
     /// recorded at the last cache write, the cached overrides are discarded so
-    /// that freshly-shipped bundled defaults take precedence. Return `nil` to
+    /// that freshly-shipped bundled defaults take precedence, and the
+    /// ``minimumFetchInterval`` throttle is reset so the next fetch runs
+    /// immediately. Return `nil` to
     /// skip build-number invalidation. Defaults to ``defaultBuildNumberProvider``.
     public var buildNumberProvider: (@Sendable () -> Int?)?
 

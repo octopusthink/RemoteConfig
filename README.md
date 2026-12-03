@@ -163,7 +163,8 @@ Refresh behaviour is controlled by `RemoteConfiguration`:
 - `minimumFetchInterval` — the throttle between successful network fetches
   (default: **48 hours**). `fetchRemoteUpdates(forceUpdate: true)` bypasses it.
 - `buildNumberProvider` — when you ship a new build (a higher `CFBundleVersion`),
-  cached overrides are discarded so freshly-bundled defaults are used.
+  cached overrides are discarded so freshly-bundled defaults are used, and the
+  next fetch skips the `minimumFetchInterval` throttle.
   Pass `nil` to disable this behaviour.
 
 You can also trigger refreshes manually:
@@ -171,6 +172,22 @@ You can also trigger refreshes manually:
 ```swift
 await RemoteConfig.shared.fetchRemoteUpdates(forceUpdate: true)
 ```
+
+To see when the values were last refreshed from the remote endpoint, read
+`lastRefreshed`. It is `nil` until a remote fetch has succeeded (i.e. while only
+bundled defaults are in use), and is restored with cached overrides on relaunch:
+
+```swift
+if let lastRefreshed = RemoteConfig.shared.lastRefreshed {
+    print("Remote config last refreshed \(lastRefreshed.formatted())")
+} else {
+    print("Using bundled defaults only")
+}
+```
+
+If you only need to know whether remote values are in effect, use
+`hasRemoteValues`. It's `false` until a remote fetch has succeeded for this
+build of the app, and SwiftUI views that read it update when it changes.
 
 ## Configuration reference
 
