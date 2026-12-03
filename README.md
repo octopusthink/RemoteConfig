@@ -33,7 +33,7 @@ Add it to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/octopusthink/RemoteConfig.git", from: "1.1.0")
+    .package(url: "https://github.com/octopusthink/RemoteConfig.git", from: "1.2.0")
 ]
 ```
 
